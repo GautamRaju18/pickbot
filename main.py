@@ -25,6 +25,7 @@ if _env.exists():
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("pickbot")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # per-request INFO lines drown the bot's own logs
 
 REGION = os.environ.get("REGION", "IN")
 KINDS = ("movie", "tv")
@@ -154,25 +155,32 @@ async def llm_parse(text: str) -> dict:
 # ---------- recommend ----------
 
 async def recommend(phone: str, q: dict, subs: list[str]) -> list[dict]:
-    kind = q["kind"]
+    kind, seed = q["kind"], None
+    genre_ids, lang = [GENRES[kind][g] for g in q["genres"]], q["language"]
     if q["similar_to"]:
         hits = (await tmdb(f"/search/{kind}", {"query": q["similar_to"]}))["results"]
-        results = (await tmdb(f"/{kind}/{hits[0]['id']}/recommendations"))["results"] if hits else []
-    else:
-        params = {"watch_region": REGION, "with_watch_monetization_types": "flatrate",
-                  "sort_by": "popularity.desc", "vote_count.gte": 20}
-        if subs:
-            params["with_watch_providers"] = "|".join(str(PROVIDERS[s]) for s in subs if s in PROVIDERS)
-        if q["genres"]:
-            params["with_genres"] = ",".join(str(GENRES[kind][g]) for g in q["genres"])
-        if q["max_minutes"] and kind == "movie":
-            params["with_runtime.lte"] = q["max_minutes"]
-        if q["language"]:
-            params["with_original_language"] = q["language"]
-        # ponytail: pages 1-2 only, so ~40 titles per query before "nothing new"; page deeper when users hit it.
-        pages = await asyncio.gather(*(tmdb(f"/discover/{kind}", {**params, "page": p}) for p in (1, 2)))
-        results = [r for p in pages for r in p["results"]]
+        if not hits:
+            return []
+        # TMDB /recommendations for Indian titles is mostly old US/UK shows not streaming in IN
+        # (Panchayat -> The Vicar of Dibley), so discover look-alikes by the seed's genres + language.
+        seed = hits[0]
+        genre_ids, lang = seed["genre_ids"][:2], seed["original_language"]
+    params = {"watch_region": REGION, "with_watch_monetization_types": "flatrate",
+              "sort_by": "popularity.desc", "vote_count.gte": 20, "vote_average.gte": 6}
+    if subs:
+        params["with_watch_providers"] = "|".join(str(PROVIDERS[s]) for s in subs if s in PROVIDERS)
+    if genre_ids:
+        params["with_genres"] = ",".join(map(str, genre_ids))
+    if q["max_minutes"] and kind == "movie":
+        params["with_runtime.lte"] = q["max_minutes"]
+    if lang:
+        params["with_original_language"] = lang
+    # ponytail: pages 1-2 only, so ~40 titles per query before "nothing new"; page deeper when users hit it.
+    pages = await asyncio.gather(*(tmdb(f"/discover/{kind}", {**params, "page": p}) for p in (1, 2)))
+    results = [r for p in pages for r in p["results"]]
     seen = {i for (i,) in db.execute("SELECT id FROM seen WHERE phone=? AND kind=?", (phone, kind))}
+    if seed:
+        seen.add(seed["id"])
     cands = list({r["id"]: r for r in results if r["id"] not in seen}.values())[:12]
     provs = await asyncio.gather(*(where(kind, r["id"]) for r in cands))
     picks = []
@@ -244,8 +252,8 @@ async def _handle(phone: str, text: str) -> str:
     # Anything else: a recommendation request. The LLM only classifies; it never writes the reply.
     try:
         q = await llm_parse(text)
-    except Exception:
-        log.exception("LLM down, falling back to popular picks")
+    except Exception as e:
+        log.warning("LLM unavailable (%r), falling back to popular picks", e)
         q = POPULAR
     if not q["on_topic"]:
         return HELP

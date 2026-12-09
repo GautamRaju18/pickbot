@@ -61,9 +61,12 @@ async def fake_tmdb(path, params=None):
         return {"genres": [{"id": 35, "name": "Comedy"}, {"id": 53, "name": "Thriller"}]}
     if path.startswith("/watch/providers/"):
         return {"results": [{"provider_name": n, "provider_id": i} for n, i in main.PROVIDERS.items()]}
-    if path == "/discover/movie":
+    if path == "/search/tv":
+        return {"results": [{"id": 1, "name": "Panchayat", "genre_ids": [35, 18], "original_language": "hi"}]}
+    if path in ("/discover/movie", "/discover/tv"):
         ids = range(1, 5) if params["page"] == 1 else range(5, 9)
-        return {"results": [{"id": i, "title": f"Movie {i}", "release_date": "2020-01-01", "vote_average": 7.0}
+        key = "title" if path.endswith("movie") else "name"
+        return {"results": [{"id": i, key: f"Movie {i}", "release_date": "2020-01-01", "vote_average": 7.0}
                             for i in ids]}
     if path.endswith("/watch/providers"):
         i = int(path.split("/")[2])
@@ -99,6 +102,7 @@ def test_full_flow():
     assert disc["with_watch_providers"] == "8|119|2336"
     assert disc["with_genres"] == "35" and disc["with_runtime.lte"] == 120
     assert disc["with_watch_monetization_types"] == "flatrate" and disc["watch_region"] == "IN"
+    assert disc["vote_average.gte"] == 6
 
     assert "Movie 1 (2020)" in say("save 1")
     assert "1. Movie 1 (2020)" in say("list")
@@ -110,6 +114,17 @@ def test_full_flow():
     for t in ("Movie 1 ", "Movie 3 ", "Movie 4 "):
         assert t not in r2  # never repeat a title
     assert "Movie 5 (2020)" in r2 and "Movie 8 (2020)" in r2
+
+
+def test_similar_to_uses_seed_genres_and_language(monkeypatch):
+    async def like(text):
+        return {**main.POPULAR, "kind": "tv", "similar_to": "Panchayat"}
+    monkeypatch.setattr(main, "llm_parse", like)
+    r = say("show like Panchayat")
+    disc = next(p for path, p in CALLS if path == "/discover/tv")
+    assert disc["with_genres"] == "35,18" and disc["with_original_language"] == "hi"
+    assert "Movie 1 " not in r  # the seed itself is never a pick
+    assert "1. *Movie 2 (2020)*" in r  # no subs set, so any provider counts
 
 
 def test_save_without_picks():
