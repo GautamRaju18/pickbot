@@ -1,0 +1,12 @@
+[project]
+name = "pickbot"
+version = "0.1.0"
+description = "WhatsApp bot: what to watch on the OTT apps you already pay for"
+requires-python = ">=3.12"
+dependencies = ["fastapi", "uvicorn", "httpx"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false
